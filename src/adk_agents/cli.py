@@ -267,6 +267,28 @@ def visualize(
 
 
 @app.command()
+def harness(
+    host: str = typer.Option("0.0.0.0", "--host", "-h", help="Server host"),
+    port: int = typer.Option(8080, "--port", "-p", help="Server port"),
+):
+    """Start the STAX-like testing harness UI."""
+    console.print(Panel(
+        f"[bold blue]ADK Testing Harness[/bold blue]\n\n"
+        f"[green]Open http://localhost:{port} in your browser[/green]\n\n"
+        f"Features:\n"
+        f"  • Run benchmarks with real-time progress\n"
+        f"  • View detailed results and metrics\n"
+        f"  • Compare evaluation runs\n"
+        f"  • Export results in JSON/CSV",
+        title="🧪 Testing Harness",
+    ))
+
+    from adk_agents.harness import run_harness
+
+    run_harness(host=host, port=port)
+
+
+@app.command()
 def config(
     show: bool = typer.Option(False, "--show", "-s", help="Show current configuration"),
     set_key: Optional[str] = typer.Option(None, "--set", help="Set a configuration value (KEY=VALUE)"),
