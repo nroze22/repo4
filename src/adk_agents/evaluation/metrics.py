@@ -2,10 +2,12 @@
 Metrics System for ADK Agents Evaluation.
 
 Multi-dimensional metrics for comprehensive agent evaluation.
+Supports both rule-based and semantic (embedding-based) evaluation.
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -14,6 +16,13 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from pydantic import BaseModel, Field, ConfigDict
+
+from adk_agents.evaluation.semantic import (
+    SemanticEvaluator,
+    SemanticAccuracyMetric as SemanticAccuracyEvaluator,
+    MathAnswerEvaluator,
+    CodeEvaluator,
+)
 
 
 @dataclass
@@ -75,8 +84,10 @@ class AccuracyMetric(Metric):
     Supports:
     - Exact match
     - Fuzzy matching
-    - Semantic similarity
+    - Semantic similarity (using embeddings)
     - Keyword presence
+    - Math answer evaluation
+    - Code correctness
     """
 
     def __init__(
@@ -85,11 +96,36 @@ class AccuracyMetric(Metric):
         match_type: str = "fuzzy",
         case_sensitive: bool = False,
         threshold: float = 0.8,
+        use_semantic: bool = False,
     ):
         super().__init__(name, "Measures response accuracy")
         self.match_type = match_type
         self.case_sensitive = case_sensitive
         self.threshold = threshold
+        self.use_semantic = use_semantic
+
+        # Lazy-loaded evaluators
+        self._semantic_evaluator: SemanticEvaluator | None = None
+        self._math_evaluator: MathAnswerEvaluator | None = None
+        self._code_evaluator: CodeEvaluator | None = None
+
+    def _get_semantic_evaluator(self) -> SemanticEvaluator:
+        """Lazy load semantic evaluator."""
+        if self._semantic_evaluator is None:
+            self._semantic_evaluator = SemanticEvaluator()
+        return self._semantic_evaluator
+
+    def _get_math_evaluator(self) -> MathAnswerEvaluator:
+        """Lazy load math evaluator."""
+        if self._math_evaluator is None:
+            self._math_evaluator = MathAnswerEvaluator()
+        return self._math_evaluator
+
+    def _get_code_evaluator(self) -> CodeEvaluator:
+        """Lazy load code evaluator."""
+        if self._code_evaluator is None:
+            self._code_evaluator = CodeEvaluator()
+        return self._code_evaluator
 
     def evaluate(
         self,
@@ -97,62 +133,179 @@ class AccuracyMetric(Metric):
         expected: Any = None,
         context: dict[str, Any] | None = None,
     ) -> MetricResult:
-        """Evaluate accuracy."""
+        """Evaluate accuracy (sync wrapper for async evaluation)."""
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                # We're in an async context, create a new task
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    future = pool.submit(
+                        asyncio.run,
+                        self._evaluate_async(actual, expected, context)
+                    )
+                    return future.result()
+            else:
+                return loop.run_until_complete(
+                    self._evaluate_async(actual, expected, context)
+                )
+        except RuntimeError:
+            # No event loop, create one
+            return asyncio.run(self._evaluate_async(actual, expected, context))
+
+    async def evaluate_async(
+        self,
+        actual: Any,
+        expected: Any = None,
+        context: dict[str, Any] | None = None,
+    ) -> MetricResult:
+        """Async version of evaluate."""
+        return await self._evaluate_async(actual, expected, context)
+
+    async def _evaluate_async(
+        self,
+        actual: Any,
+        expected: Any = None,
+        context: dict[str, Any] | None = None,
+    ) -> MetricResult:
+        """Internal async evaluation."""
         context = context or {}
 
         actual_str = str(actual)
         expected_str = str(expected) if expected else ""
 
-        if not self.case_sensitive:
-            actual_str = actual_str.lower()
-            expected_str = expected_str.lower()
+        # Determine evaluation type from context
+        eval_type = context.get("evaluation_type", self.match_type)
 
-        if self.match_type == "exact":
-            score = 1.0 if actual_str == expected_str else 0.0
-        elif self.match_type == "contains":
-            score = 1.0 if expected_str in actual_str else 0.0
-        elif self.match_type == "fuzzy":
-            score = self._fuzzy_match(actual_str, expected_str)
-        elif self.match_type == "keywords":
-            keywords = context.get("expected_contains", [])
-            score = self._keyword_match(actual_str, keywords)
+        # Math evaluation
+        if eval_type == "math":
+            result = await self._get_math_evaluator().evaluate(actual_str, expected_str)
+            return MetricResult(
+                metric_name=self.name,
+                score=result["score"],
+                raw_value=result.get("details", {}),
+                details={
+                    "match_type": "math",
+                    "passed": result["passed"],
+                    **result.get("details", {}),
+                },
+            )
+
+        # Code evaluation
+        if eval_type == "code":
+            test_cases = context.get("test_cases", [])
+            if test_cases:
+                result = await self._get_code_evaluator().evaluate(actual_str, test_cases)
+                return MetricResult(
+                    metric_name=self.name,
+                    score=result["score"],
+                    raw_value=result.get("details", {}),
+                    details={
+                        "match_type": "code",
+                        "passed": result["passed"],
+                        **result.get("details", {}),
+                    },
+                )
+
+        # Semantic evaluation using embeddings
+        if eval_type == "semantic" or self.use_semantic:
+            evaluator = self._get_semantic_evaluator()
+
+            # Check for alternative answers
+            alternative_answers = context.get("alternative_answers", [])
+            if alternative_answers:
+                result = await evaluator.evaluate_multi_reference(
+                    actual_str,
+                    [expected_str] + alternative_answers,
+                )
+            else:
+                result = await evaluator.similarity(actual_str, expected_str)
+
+            return MetricResult(
+                metric_name=self.name,
+                score=result.score,
+                raw_value={"actual": actual_str[:200], "expected": expected_str[:200]},
+                details={
+                    "match_type": "semantic",
+                    "passed": result.score >= self.threshold,
+                    "method": result.method,
+                    **result.details,
+                },
+            )
+
+        # Standard text-based evaluation
+        if not self.case_sensitive:
+            actual_lower = actual_str.lower()
+            expected_lower = expected_str.lower()
         else:
-            score = self._fuzzy_match(actual_str, expected_str)
+            actual_lower = actual_str
+            expected_lower = expected_str
+
+        if eval_type == "exact":
+            score = 1.0 if actual_lower == expected_lower else 0.0
+        elif eval_type == "contains":
+            score = 1.0 if expected_lower in actual_lower else 0.0
+        elif eval_type == "fuzzy":
+            score = self._fuzzy_match(actual_lower, expected_lower)
+        elif eval_type == "keywords":
+            keywords = context.get("expected_contains", [])
+            score = self._keyword_match(actual_lower, keywords)
+        else:
+            score = self._fuzzy_match(actual_lower, expected_lower)
 
         return MetricResult(
             metric_name=self.name,
             score=score,
             raw_value={"actual": actual_str[:200], "expected": expected_str[:200]},
             details={
-                "match_type": self.match_type,
+                "match_type": eval_type,
                 "passed": score >= self.threshold,
             },
         )
 
     def _fuzzy_match(self, actual: str, expected: str) -> float:
-        """Calculate fuzzy match score using Levenshtein ratio."""
+        """Calculate fuzzy match score using token overlap and Jaccard similarity."""
         if not expected:
             return 1.0 if not actual else 0.0
 
-        # Simple token-based similarity
+        # Token-based similarity
         actual_tokens = set(re.findall(r"\w+", actual))
         expected_tokens = set(re.findall(r"\w+", expected))
 
         if not expected_tokens:
             return 1.0
 
+        # Jaccard similarity (intersection over union)
         intersection = actual_tokens & expected_tokens
-        return len(intersection) / len(expected_tokens)
+        union = actual_tokens | expected_tokens
+
+        if not union:
+            return 1.0
+
+        # Combine recall (how much of expected is covered) with Jaccard
+        recall = len(intersection) / len(expected_tokens)
+        jaccard = len(intersection) / len(union)
+
+        # Weighted combination favoring recall
+        return 0.7 * recall + 0.3 * jaccard
 
     def _keyword_match(self, actual: str, keywords: list[str]) -> float:
-        """Check for keyword presence."""
+        """Check for keyword presence with partial matching."""
         if not keywords:
             return 1.0
 
-        matches = sum(
-            1 for kw in keywords
-            if kw.lower() in actual
-        )
+        matches = 0
+        for kw in keywords:
+            kw_lower = kw.lower() if not self.case_sensitive else kw
+            if kw_lower in actual:
+                matches += 1
+            else:
+                # Partial match for longer keywords
+                kw_tokens = set(re.findall(r"\w+", kw_lower))
+                actual_tokens = set(re.findall(r"\w+", actual))
+                if kw_tokens and kw_tokens.issubset(actual_tokens):
+                    matches += 0.5
+
         return matches / len(keywords)
 
 
@@ -500,10 +653,23 @@ class CompositeMetric(Metric):
         )
 
 
-def create_default_metrics() -> list[Metric]:
+def create_default_metrics(use_semantic: bool = False) -> list[Metric]:
     """Create a default set of evaluation metrics."""
     return [
-        AccuracyMetric(match_type="fuzzy"),
+        AccuracyMetric(match_type="fuzzy", use_semantic=use_semantic),
+        LatencyMetric(),
+        CostMetric(),
+        ReasoningQualityMetric(),
+        ToolEfficiencyMetric(),
+        SafetyMetric(),
+    ]
+
+
+def create_semantic_metrics() -> list[Metric]:
+    """Create metrics with semantic evaluation enabled."""
+    return [
+        AccuracyMetric(name="semantic_accuracy", match_type="semantic", use_semantic=True),
+        AccuracyMetric(name="math_accuracy", match_type="math"),
         LatencyMetric(),
         CostMetric(),
         ReasoningQualityMetric(),

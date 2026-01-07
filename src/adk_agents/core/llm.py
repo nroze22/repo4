@@ -406,16 +406,13 @@ class AnthropicClient(BaseLLMClient):
 
 
 class GoogleClient(BaseLLMClient):
-    """Google Generative AI client."""
+    """Google Generative AI client - delegates to robust GeminiClient."""
 
     def __init__(self, config: LLMConfig):
         super().__init__(config)
-        try:
-            import google.generativeai as genai
-            genai.configure(api_key=config.api_key)
-            self._model = genai.GenerativeModel(config.model)
-        except ImportError:
-            raise ImportError("google-generativeai package required")
+        # Use the robust Gemini implementation
+        from adk_agents.core.gemini import GeminiClient
+        self._gemini = GeminiClient(config)
 
     async def complete(
         self,
@@ -423,30 +420,8 @@ class GoogleClient(BaseLLMClient):
         tools: list[ToolDefinition] | None = None,
         **kwargs: Any,
     ) -> LLMResponse:
-        """Generate a completion using Google AI."""
-        start_time = datetime.now()
-
-        # Convert messages to Google format
-        history = []
-        for m in messages[:-1]:
-            role = "user" if m.role in ("user", "system") else "model"
-            history.append({"role": role, "parts": [m.content]})
-
-        chat = self._model.start_chat(history=history)
-        response = await asyncio.to_thread(
-            chat.send_message,
-            messages[-1].content if messages else "",
-        )
-
-        latency = (datetime.now() - start_time).total_seconds() * 1000
-
-        return LLMResponse(
-            content=response.text,
-            finish_reason="stop",
-            model=self.config.model,
-            provider=LLMProvider.GOOGLE,
-            latency_ms=latency,
-        )
+        """Generate a completion using Gemini."""
+        return await self._gemini.complete(messages, tools, **kwargs)
 
     async def stream(
         self,
@@ -454,23 +429,17 @@ class GoogleClient(BaseLLMClient):
         tools: list[ToolDefinition] | None = None,
         **kwargs: Any,
     ) -> AsyncIterator[StreamChunk]:
-        """Stream a completion from Google AI."""
-        history = []
-        for m in messages[:-1]:
-            role = "user" if m.role in ("user", "system") else "model"
-            history.append({"role": role, "parts": [m.content]})
+        """Stream a completion from Gemini."""
+        async for chunk in self._gemini.stream(messages, tools, **kwargs):
+            yield chunk
 
-        chat = self._model.start_chat(history=history)
+    async def embed(self, text: str) -> list[float]:
+        """Generate embeddings for text."""
+        return await self._gemini.embed(text)
 
-        response = await asyncio.to_thread(
-            chat.send_message,
-            messages[-1].content if messages else "",
-            stream=True,
-        )
-
-        for chunk in response:
-            if chunk.text:
-                yield StreamChunk(type="text", content=chunk.text)
+    async def semantic_similarity(self, text1: str, text2: str) -> float:
+        """Calculate semantic similarity between two texts."""
+        return await self._gemini.semantic_similarity(text1, text2)
 
 
 def create_llm_client(config: LLMConfig) -> BaseLLMClient:

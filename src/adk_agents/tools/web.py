@@ -2,6 +2,7 @@
 Web Tools for ADK Agents.
 
 Tools for web search, fetching, and scraping.
+Includes Gemini-powered grounded search for accurate, up-to-date information.
 """
 
 from __future__ import annotations
@@ -18,6 +19,327 @@ import httpx
 from pydantic import BaseModel, Field
 
 from adk_agents.core.tools import Tool, ToolDefinition, ToolParameter, ToolError
+
+
+class GeminiGroundedSearchTool(Tool):
+    """
+    Grounded search using Google Gemini with Google Search grounding.
+
+    This tool uses Gemini's built-in grounding capability to provide
+    accurate, up-to-date information backed by Google Search results.
+    Much more reliable than traditional web scraping.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "gemini-1.5-flash",
+        timeout_seconds: float = 60.0,
+    ):
+        super().__init__(
+            name="gemini_grounded_search",
+            description="Search for information using Gemini with Google Search grounding",
+            timeout_seconds=timeout_seconds,
+            tags=["web", "search", "grounded", "gemini"],
+        )
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY")
+        self.model = model
+        self._client = None
+
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters=[
+                ToolParameter(
+                    name="query",
+                    type="str",
+                    description="The search query or question to answer",
+                    required=True,
+                ),
+                ToolParameter(
+                    name="detailed",
+                    type="bool",
+                    description="Whether to provide a detailed response",
+                    required=False,
+                    default=True,
+                ),
+            ],
+            returns="dict",
+            returns_description="Search results with grounded answer, sources, and citations",
+            tags=self.tags,
+        )
+
+    async def _ensure_client(self):
+        """Initialize the Gemini client lazily."""
+        if self._client is None:
+            try:
+                import google.generativeai as genai
+                from google.generativeai import protos
+
+                genai.configure(api_key=self.api_key)
+                self._client = genai
+                self._protos = protos
+            except ImportError:
+                raise ToolError(
+                    "google-generativeai package required: pip install google-generativeai",
+                    tool_name=self.name,
+                )
+
+    async def execute(
+        self,
+        query: str,
+        detailed: bool = True,
+    ) -> dict[str, Any]:
+        """Execute grounded search using Gemini."""
+        await self._ensure_client()
+
+        try:
+            # Configure the model with Google Search grounding
+            model = self._client.GenerativeModel(
+                model_name=self.model,
+                tools="google_search_retrieval",
+            )
+
+            # Create the prompt
+            if detailed:
+                prompt = f"""Based on current information from Google Search, please answer the following question thoroughly:
+
+{query}
+
+Provide a comprehensive answer with:
+1. The main answer to the question
+2. Key supporting facts
+3. Any relevant context or nuances
+4. Sources of information where available
+
+Be specific and cite your sources."""
+            else:
+                prompt = f"Using current Google Search results, briefly answer: {query}"
+
+            # Generate response with grounding
+            response = await asyncio.to_thread(
+                model.generate_content,
+                prompt,
+            )
+
+            # Extract grounding metadata if available
+            grounding_metadata = {}
+            sources = []
+
+            if hasattr(response, 'candidates') and response.candidates:
+                candidate = response.candidates[0]
+
+                if hasattr(candidate, 'grounding_metadata'):
+                    gm = candidate.grounding_metadata
+
+                    if hasattr(gm, 'grounding_chunks'):
+                        for chunk in gm.grounding_chunks:
+                            if hasattr(chunk, 'web'):
+                                sources.append({
+                                    "title": getattr(chunk.web, 'title', ''),
+                                    "url": getattr(chunk.web, 'uri', ''),
+                                })
+
+                    if hasattr(gm, 'grounding_supports'):
+                        grounding_metadata['supports'] = [
+                            {
+                                "text": getattr(s, 'segment', {}).get('text', ''),
+                                "confidence": getattr(s, 'confidence_scores', []),
+                            }
+                            for s in gm.grounding_supports
+                        ]
+
+                    if hasattr(gm, 'search_entry_point'):
+                        grounding_metadata['search_query'] = getattr(
+                            gm.search_entry_point, 'rendered_content', ''
+                        )
+
+            return {
+                "query": query,
+                "answer": response.text,
+                "sources": sources,
+                "grounding_metadata": grounding_metadata,
+                "model": self.model,
+                "grounded": True,
+            }
+
+        except Exception as e:
+            # Fall back to non-grounded search if grounding fails
+            return await self._fallback_search(query, str(e))
+
+    async def _fallback_search(self, query: str, error: str) -> dict[str, Any]:
+        """Fallback to regular Gemini if grounding is unavailable."""
+        try:
+            model = self._client.GenerativeModel(model_name=self.model)
+            response = await asyncio.to_thread(
+                model.generate_content,
+                f"Please answer this question based on your knowledge: {query}"
+            )
+
+            return {
+                "query": query,
+                "answer": response.text,
+                "sources": [],
+                "grounding_metadata": {},
+                "model": self.model,
+                "grounded": False,
+                "fallback_reason": error,
+            }
+        except Exception as e:
+            raise ToolError(f"Search failed: {e}", tool_name=self.name)
+
+
+class GeminiResearchTool(Tool):
+    """
+    Advanced research tool using Gemini for multi-query synthesis.
+
+    Performs multiple grounded searches and synthesizes results
+    into a comprehensive research report.
+    """
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        model: str = "gemini-1.5-pro",
+        timeout_seconds: float = 120.0,
+    ):
+        super().__init__(
+            name="gemini_research",
+            description="Conduct comprehensive research on a topic using multiple searches",
+            timeout_seconds=timeout_seconds,
+            tags=["web", "research", "grounded", "gemini"],
+        )
+        self.api_key = api_key or os.getenv("GOOGLE_API_KEY")
+        self.model = model
+        self._search_tool = GeminiGroundedSearchTool(api_key=api_key)
+
+    def get_definition(self) -> ToolDefinition:
+        return ToolDefinition(
+            name=self.name,
+            description=self.description,
+            parameters=[
+                ToolParameter(
+                    name="topic",
+                    type="str",
+                    description="The topic to research",
+                    required=True,
+                ),
+                ToolParameter(
+                    name="aspects",
+                    type="list",
+                    description="Specific aspects to explore (optional)",
+                    required=False,
+                    default=[],
+                ),
+                ToolParameter(
+                    name="depth",
+                    type="str",
+                    description="Research depth: 'quick', 'standard', 'deep'",
+                    required=False,
+                    default="standard",
+                    enum=["quick", "standard", "deep"],
+                ),
+            ],
+            returns="dict",
+            returns_description="Comprehensive research report with findings and sources",
+            tags=self.tags,
+        )
+
+    async def execute(
+        self,
+        topic: str,
+        aspects: list[str] | None = None,
+        depth: str = "standard",
+    ) -> dict[str, Any]:
+        """Execute comprehensive research."""
+        aspects = aspects or []
+
+        # Generate research queries based on depth
+        if depth == "quick":
+            queries = [topic]
+        elif depth == "standard":
+            queries = [
+                topic,
+                f"latest developments in {topic}",
+                f"{topic} key facts and statistics",
+            ]
+            queries.extend([f"{topic} {aspect}" for aspect in aspects[:2]])
+        else:  # deep
+            queries = [
+                topic,
+                f"latest developments in {topic}",
+                f"{topic} key facts and statistics",
+                f"{topic} history and background",
+                f"{topic} future trends and predictions",
+                f"challenges and controversies in {topic}",
+            ]
+            queries.extend([f"{topic} {aspect}" for aspect in aspects])
+
+        # Execute searches in parallel
+        search_tasks = [
+            self._search_tool.execute(query, detailed=True)
+            for query in queries
+        ]
+        results = await asyncio.gather(*search_tasks, return_exceptions=True)
+
+        # Compile findings
+        all_findings = []
+        all_sources = []
+
+        for i, result in enumerate(results):
+            if isinstance(result, Exception):
+                continue
+
+            all_findings.append({
+                "query": queries[i],
+                "answer": result.get("answer", ""),
+                "grounded": result.get("grounded", False),
+            })
+
+            all_sources.extend(result.get("sources", []))
+
+        # Deduplicate sources
+        seen_urls = set()
+        unique_sources = []
+        for source in all_sources:
+            url = source.get("url", "")
+            if url and url not in seen_urls:
+                seen_urls.add(url)
+                unique_sources.append(source)
+
+        # Synthesize report
+        synthesis = self._synthesize_findings(topic, all_findings)
+
+        return {
+            "topic": topic,
+            "depth": depth,
+            "queries_executed": len(queries),
+            "findings": all_findings,
+            "synthesis": synthesis,
+            "sources": unique_sources[:20],  # Top 20 sources
+            "timestamp": datetime.now().isoformat(),
+        }
+
+    def _synthesize_findings(
+        self,
+        topic: str,
+        findings: list[dict[str, Any]],
+    ) -> str:
+        """Synthesize findings into a coherent summary."""
+        if not findings:
+            return f"No findings available for '{topic}'."
+
+        sections = [f"# Research Summary: {topic}\n"]
+
+        for finding in findings:
+            query = finding.get("query", "")
+            answer = finding.get("answer", "")
+
+            if answer:
+                sections.append(f"## {query}\n{answer}\n")
+
+        return "\n".join(sections)
 
 
 class SearchResult(BaseModel):
